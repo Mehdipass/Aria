@@ -1,6 +1,7 @@
 package com.example.shoplookup
 
 import android.Manifest
+import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Bundle
 import android.util.Size
@@ -18,6 +19,7 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -29,6 +31,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -41,6 +44,26 @@ import java.util.concurrent.Executors
 
 private val BrandPrimary = Color(0xFFD32F2F)
 private val BrandAccent = Color(0xFFF3921F)
+
+private const val PREFS_NAME = "shop_lookup_prefs"
+private const val KEY_SERVER_URL = "server_url"
+
+private fun normalizeServerUrl(rawInput: String): String {
+    var value = rawInput.trim().trimEnd('/')
+    if (value.isEmpty()) return ""
+    if (!value.startsWith("http://", ignoreCase = true) &&
+        !value.startsWith("https://", ignoreCase = true)
+    ) {
+        value = "http://$value"
+    }
+    val withoutScheme = value.removePrefix("http://").removePrefix("https://")
+    val hasPort = withoutScheme.substringAfter("/", "").contains(":") ||
+        (!withoutScheme.contains("/") && withoutScheme.contains(":"))
+    if (!hasPort) {
+        value = "$value:8000"
+    }
+    return value
+}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -66,9 +89,14 @@ class MainActivity : ComponentActivity() {
 fun ShopBarcodeScreen() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val prefs = remember { context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
 
-    var serverUrl by remember { mutableStateOf("http://192.168.1.50:8000") }
-    var isScanning by remember { mutableStateOf(true) }
+    val savedUrl = remember { prefs.getString(KEY_SERVER_URL, "") ?: "" }
+    var serverUrlInput by remember { mutableStateOf(savedUrl) }
+    var activeServerUrl by remember { mutableStateOf(normalizeServerUrl(savedUrl)) }
+    var saveFeedback by remember { mutableStateOf<String?>(null) }
+
+    var isScanning by remember { mutableStateOf(false) }
     var isLoading by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var product by remember { mutableStateOf<ProductInfo?>(null) }
@@ -91,17 +119,42 @@ fun ShopBarcodeScreen() {
         if (!hasCameraPermission) {
             permissionLauncher.launch(Manifest.permission.CAMERA)
         }
+        if (activeServerUrl.isNotBlank() && hasCameraPermission) {
+            isScanning = true
+        }
+    }
+
+    fun saveServerAddress(): Boolean {
+        val normalized = normalizeServerUrl(serverUrlInput)
+        if (normalized.isBlank()) {
+            errorMessage = "لطفاً ابتدا آدرس IP سرور فروشگاه را وارد کنید."
+            saveFeedback = null
+            return false
+        }
+        prefs.edit().putString(KEY_SERVER_URL, normalized).apply()
+        serverUrlInput = normalized
+        activeServerUrl = normalized
+        errorMessage = null
+        saveFeedback = "آدرس ذخیره شد: $normalized"
+        return true
     }
 
     fun queryBarcode(scanned: String) {
         if (scanned.isBlank() || isLoading) return
+        val targetUrl = normalizeServerUrl(serverUrlInput).ifBlank { activeServerUrl }
+        if (targetUrl.isBlank()) {
+            isScanning = false
+            errorMessage = "آدرس سرور فروشگاه وارد نشده است. آدرس را وارد و ذخیره کنید."
+            return
+        }
+        activeServerUrl = targetUrl
         lastScannedCode = scanned
         isScanning = false
         isLoading = true
         errorMessage = null
 
         scope.launch {
-            val result = ProductLookupClient.fetchProduct(serverUrl, scanned)
+            val result = ProductLookupClient.fetchProduct(targetUrl, scanned)
             isLoading = false
             result
                 .onSuccess { info ->
@@ -123,21 +176,50 @@ fun ShopBarcodeScreen() {
     ) {
         BrandHeader()
 
-        OutlinedTextField(
-            value = serverUrl,
-            onValueChange = { serverUrl = it },
-            label = { Text("آدرس سرور داخلی (Wi-Fi)") },
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth()
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            OutlinedTextField(
+                value = serverUrlInput,
+                onValueChange = {
+                    serverUrlInput = it
+                    saveFeedback = null
+                },
+                label = { Text("آدرس سرور فروشگاه (مثال: 192.168.1.50)") },
+                placeholder = { Text("http://192.168.1.50:8000") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                modifier = Modifier.weight(1f)
+            )
+
+            Button(
+                onClick = {
+                    if (saveServerAddress() && hasCameraPermission) {
+                        isScanning = true
+                    }
+                }
+            ) {
+                Text("ذخیره")
+            }
+        }
+
+        saveFeedback?.let { msg ->
+            Text(
+                text = msg,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.primary
+            )
+        }
 
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(210.dp)
+                .height(200.dp)
                 .clip(RoundedCornerShape(10.dp))
         ) {
-            if (hasCameraPermission && isScanning) {
+            if (hasCameraPermission && isScanning && normalizeServerUrl(serverUrlInput).isNotBlank()) {
                 BarcodeCameraPreview(
                     onBarcodeDetected = { code -> queryBarcode(code) }
                 )
@@ -151,13 +233,19 @@ fun ShopBarcodeScreen() {
                             onClick = {
                                 if (!hasCameraPermission) {
                                     permissionLauncher.launch(Manifest.permission.CAMERA)
-                                } else {
+                                } else if (saveServerAddress()) {
                                     errorMessage = null
                                     isScanning = true
                                 }
                             }
                         ) {
-                            Text(if (!hasCameraPermission) "اجازه دسترسی به دوربین" else "اسکن بارکد جدید")
+                            Text(
+                                when {
+                                    !hasCameraPermission -> "اجازه دسترسی به دوربین"
+                                    normalizeServerUrl(serverUrlInput).isBlank() -> "ثبت IP و شروع اسکن"
+                                    else -> "اسکن بارکد جدید"
+                                }
+                            )
                         }
                     }
                 }
@@ -207,8 +295,10 @@ fun ShopBarcodeScreen() {
         ) {
             Button(
                 onClick = {
-                    errorMessage = null
-                    isScanning = true
+                    if (saveServerAddress() && hasCameraPermission) {
+                        errorMessage = null
+                        isScanning = true
+                    }
                 },
                 modifier = Modifier.weight(1f)
             ) {
