@@ -125,7 +125,7 @@ fun ShopLookupScreen() {
     var lookupError by remember { mutableStateOf<String?>(null) }
     var isLoading by remember { mutableStateOf(false) }
     var lastScannedBarcode by remember { mutableStateOf("") }
-    var lastScanTime by remember { mutableLongStateOf(0L) }
+    var lastScanTime by remember { mutableStateOf(0L) }
 
     val scannedProducts = remember { mutableStateListOf<ProductInfo>() }
 
@@ -239,7 +239,6 @@ fun ShopLookupScreen() {
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // سربرگ و لوگوها
         Card(
             colors = CardDefaults.cardColors(containerColor = Color.White),
             shape = RoundedCornerShape(14.dp),
@@ -272,7 +271,6 @@ fun ShopLookupScreen() {
             }
         }
 
-        // تنظیمات IP سرور و دکمه تست اتصال (بدون فیلد پورت)
         Card(
             colors = CardDefaults.cardColors(containerColor = Color.White),
             shape = RoundedCornerShape(14.dp),
@@ -334,7 +332,6 @@ fun ShopLookupScreen() {
             }
         }
 
-        // کادر اسکنر کوچک‌تر (ارتفاع 180dp)
         Card(
             colors = CardDefaults.cardColors(containerColor = Color.White),
             shape = RoundedCornerShape(14.dp),
@@ -377,7 +374,6 @@ fun ShopLookupScreen() {
             }
         }
 
-        // نمایش نتیجه استعلام
         if (isLoading) {
             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
         }
@@ -413,7 +409,12 @@ fun ShopLookupScreen() {
                         fontSize = 16.sp,
                         color = Color(0xFF101828)
                     )
-                    HorizontalDivider()
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(1.dp)
+                            .background(Color(0xFFE4E7EC))
+                    )
                     InfoRow("بارکد:", prod.barcode)
                     InfoRow("کد کالا:", prod.productCode)
                     InfoRow("موجودی سیستمی:", prod.stock)
@@ -422,7 +423,6 @@ fun ShopLookupScreen() {
             }
         }
 
-        // ذخیره و دانلود فایل همه محصولات اسکن‌شده
         Card(
             colors = CardDefaults.cardColors(containerColor = Color.White),
             shape = RoundedCornerShape(14.dp),
@@ -480,7 +480,6 @@ private fun exportProductsToDownloads(context: Context, items: List<ProductInfo>
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
         val fileName = "scanned_products_$timestamp.csv"
         val sb = StringBuilder()
-        // UTF-8 BOM برای نمایش صحیح حروف فارسی در اکسل
         sb.append('\uFEFF')
         sb.append("barcode,product_code,product_name,stock,last_price,scanned_at\n")
         for (item in items) {
