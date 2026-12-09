@@ -4,17 +4,25 @@ import android.Manifest
 import android.content.ContentValues
 import android.content.Context
 import android.content.pm.PackageManager
+import android.media.AudioManager
+import android.media.ToneGenerator
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.provider.MediaStore
 import android.util.Size
+import android.view.MotionEvent
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
@@ -24,7 +32,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -42,7 +49,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import com.google.mlkit.vision.barcode.BarcodeScannerOptions
 import com.google.mlkit.vision.barcode.BarcodeScanning
+import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.common.InputImage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -57,6 +66,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 data class ScannedProductItem(
     val barcode: String,
@@ -72,91 +82,94 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         setContent {
             MaterialTheme {
-                Surface(
-                    modifier = Modifier.fillMaxSize(),
-                    color = Color(0xFFECEFF4)
-                ) {
-                    ShopLookupScreen()
-                }
+                MainShopScreen()
             }
         }
     }
 }
 
-private fun extractCleanIp(raw: String): String {
-    return raw
-        .trim()
+private fun sanitizeIp(input: String): String =
+    input.trim()
         .removePrefix("http://")
         .removePrefix("https://")
         .substringBefore("/")
         .substringBefore(":")
         .trim()
+
+private fun triggerBeepAndVibrate(context: Context) {
+    try {
+        val toneGen = ToneGenerator(AudioManager.STREAM_MUSIC, 95)
+        toneGen.startTone(ToneGenerator.TONE_PROP_BEEP, 90)
+    } catch (_: Exception) {
+    }
+
+    try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val vm = context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+            vm?.defaultVibrator?.vibrate(
+                VibrationEffect.createOneShot(45, VibrationEffect.DEFAULT_AMPLITUDE)
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            val vibrator = context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                vibrator?.vibrate(VibrationEffect.createOneShot(45, VibrationEffect.DEFAULT_AMPLITUDE))
+            } else {
+                @Suppress("DEPRECATION")
+                vibrator?.vibrate(45)
+            }
+        }
+    } catch (_: Exception) {
+    }
 }
 
-private fun serverUrl(ip: String): String = "http://${extractCleanIp(ip)}:8000"
-
 @Composable
-fun ShopLookupScreen() {
+fun MainShopScreen() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val prefs = remember { context.getSharedPreferences("shop_lookup_prefs", Context.MODE_PRIVATE) }
+    val prefs = remember { context.getSharedPreferences("hamsayeh_prefs", Context.MODE_PRIVATE) }
 
-    var serverIp by remember {
-        mutableStateOf(prefs.getString("saved_server_ip", "192.168.1.50") ?: "192.168.1.50")
-    }
-    var statusMessage by remember { mutableStateOf("هنوز اتصال تست نشده است") }
-    var isConnected by remember { mutableStateOf<Boolean?>(null) }
-    var isTesting by remember { mutableStateOf(false) }
+    var ipText by remember { mutableStateOf(prefs.getString("ip", "192.168.1.50") ?: "192.168.1.50") }
+    var testResult by remember { mutableStateOf("وضعیت اتصال: بررسی نشده") }
+    var testOk by remember { mutableStateOf<Boolean?>(null) }
+    var testing by remember { mutableStateOf(false) }
+    var torchEnabled by remember { mutableStateOf(false) }
 
-    var cameraGranted by remember {
+    var camGranted by remember {
         mutableStateOf(
             ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
         )
     }
-    val cameraPermissionLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        cameraGranted = granted
+    val askCam = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        camGranted = it
     }
-
     LaunchedEffect(Unit) {
-        if (!cameraGranted) {
-            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
-        }
+        if (!camGranted) askCam.launch(Manifest.permission.CAMERA)
     }
 
-    var activeProduct by remember { mutableStateOf<ScannedProductItem?>(null) }
-    var errorMessage by remember { mutableStateOf<String?>(null) }
-    var isQuerying by remember { mutableStateOf(false) }
-    var lastBarcode by remember { mutableStateOf("") }
-    var lastScanMillis by remember { mutableLongStateOf(0L) }
+    var latestItem by remember { mutableStateOf<ScannedProductItem?>(null) }
+    var errText by remember { mutableStateOf<String?>(null) }
+    var loading by remember { mutableStateOf(false) }
+    var prevCode by remember { mutableStateOf("") }
+    var prevTime by remember { mutableLongStateOf(0L) }
+    val collectedItems = remember { mutableStateListOf<ScannedProductItem>() }
 
-    val savedList = remember { mutableStateListOf<ScannedProductItem>() }
-
-    fun saveIpOnly() {
-        val clean = extractCleanIp(serverIp)
-        serverIp = clean
-        prefs.edit().putString("saved_server_ip", clean).apply()
-        Toast.makeText(context, "IP ذخیره شد", Toast.LENGTH_SHORT).show()
-    }
-
-    fun runConnectionCheck() {
-        val clean = extractCleanIp(serverIp)
-        if (clean.isEmpty()) {
-            isConnected = false
-            statusMessage = "IP سرور خالی است"
+    fun checkConnection() {
+        val ip = sanitizeIp(ipText)
+        if (ip.isEmpty()) {
+            testOk = false
+            testResult = "وضعیت اتصال: آدرس IP خالی است"
             return
         }
-        serverIp = clean
-        prefs.edit().putString("saved_server_ip", clean).apply()
-
+        ipText = ip
+        prefs.edit().putString("ip", ip).apply()
         scope.launch {
-            isTesting = true
-            isConnected = null
-            statusMessage = "در حال بررسی ارتباط با $clean ..."
-            val reachable = withContext(Dispatchers.IO) {
+            testing = true
+            testOk = null
+            testResult = "وضعیت اتصال: در حال تست $ip:8000 ..."
+            val ok = withContext(Dispatchers.IO) {
                 try {
-                    val conn = (URL("${serverUrl(clean)}/lookup?barcode=0").openConnection() as HttpURLConnection).apply {
+                    val conn = (URL("http://$ip:8000/lookup?barcode=0").openConnection() as HttpURLConnection).apply {
                         requestMethod = "GET"
                         connectTimeout = 2500
                         readTimeout = 2500
@@ -168,65 +181,60 @@ fun ShopLookupScreen() {
                     false
                 }
             }
-            isTesting = false
-            isConnected = reachable
-            statusMessage = if (reachable) {
-                "متصل به سرور ($clean)"
-            } else {
-                "قطع / عدم دسترسی به $clean"
-            }
+            testing = false
+            testOk = ok
+            testResult = if (ok) "وضعیت اتصال: متصل به $ip" else "وضعیت اتصال: ناموفق ($ip)"
         }
     }
 
-    fun lookupBarcode(code: String) {
-        val clean = extractCleanIp(serverIp)
-        if (clean.isEmpty()) {
-            errorMessage = "لطفاً ابتدا IP سرور را وارد کنید."
+    fun queryBarcode(rawBarcode: String) {
+        val ip = sanitizeIp(ipText)
+        if (ip.isEmpty()) {
+            errText = "ابتدا IP سرور را وارد کنید."
             return
         }
         scope.launch {
-            isQuerying = true
-            errorMessage = null
+            loading = true
+            errText = null
             try {
-                val encoded = URLEncoder.encode(code.trim(), "UTF-8")
-                val response = withContext(Dispatchers.IO) {
-                    val conn = (URL("${serverUrl(clean)}/lookup?barcode=$encoded").openConnection() as HttpURLConnection).apply {
+                val q = URLEncoder.encode(rawBarcode.trim(), "UTF-8")
+                val (code, body) = withContext(Dispatchers.IO) {
+                    val conn = (URL("http://$ip:8000/lookup?barcode=$q").openConnection() as HttpURLConnection).apply {
                         requestMethod = "GET"
                         connectTimeout = 4000
                         readTimeout = 4000
                     }
                     val status = conn.responseCode
-                    val body = (if (status in 200..299) conn.inputStream else conn.errorStream)
+                    val text = (if (status in 200..299) conn.inputStream else conn.errorStream)
                         ?.bufferedReader()?.use { it.readText() } ?: ""
                     conn.disconnect()
-                    status to body
+                    status to text
                 }
-
-                if (response.first == 200) {
-                    val obj = JSONObject(response.second)
-                    val stamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date())
+                if (code == 200) {
+                    val j = JSONObject(body)
+                    val nowStr = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date())
                     val item = ScannedProductItem(
-                        barcode = obj.optString("barcode", code),
-                        productCode = obj.optString("product_code", "-"),
-                        productName = obj.optString("product_name", "-"),
-                        stock = obj.optString("stock", "0"),
-                        lastPrice = obj.optString("last_price", "0"),
-                        scannedAt = stamp
+                        barcode = j.optString("barcode", rawBarcode),
+                        productCode = j.optString("product_code", "-"),
+                        productName = j.optString("product_name", "-"),
+                        stock = j.optString("stock", "0"),
+                        lastPrice = j.optString("last_price", "0"),
+                        scannedAt = nowStr
                     )
-                    activeProduct = item
-                    val idx = savedList.indexOfFirst { it.barcode == item.barcode }
-                    if (idx >= 0) savedList[idx] = item else savedList.add(0, item)
+                    latestItem = item
+                    val idx = collectedItems.indexOfFirst { it.barcode == item.barcode }
+                    if (idx >= 0) collectedItems[idx] = item else collectedItems.add(0, item)
                 } else {
-                    errorMessage = try {
-                        JSONObject(response.second).optString("detail", "کالا پیدا نشد.")
+                    errText = try {
+                        JSONObject(body).optString("detail", "کالا یافت نشد.")
                     } catch (_: Exception) {
-                        "کالا پیدا نشد (${response.first})"
+                        "خطای سرور: $code"
                     }
                 }
             } catch (_: Exception) {
-                errorMessage = "خطا در دریافت اطلاعات از $clean"
+                errText = "ارتباط با سرور $ip برقرار نشد."
             } finally {
-                isQuerying = false
+                loading = false
             }
         }
     }
@@ -234,50 +242,48 @@ fun ShopLookupScreen() {
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(0xFFECEFF4))
+            .background(Color(0xFFE5E7EB))
             .verticalScroll(rememberScrollState())
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // سربرگ
-        Surface(
-            color = Color.White,
+        // هدر لوگوها
+        Card(
+            colors = CardDefaults.cardColors(containerColor = Color.White),
             shape = RoundedCornerShape(12.dp),
-            shadowElevation = 1.dp,
             modifier = Modifier.fillMaxWidth()
         ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                    .padding(10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Image(
                     painter = painterResource(id = R.drawable.logo_hamsayeh),
                     contentDescription = "همسایه آریا",
-                    modifier = Modifier.size(38.dp)
+                    modifier = Modifier.size(36.dp)
                 )
                 Text(
-                    text = "همسایه آریا | استعلام کالا",
+                    text = "همسایه آریا",
                     fontWeight = FontWeight.Bold,
-                    fontSize = 14.sp,
+                    fontSize = 15.sp,
                     textAlign = TextAlign.Center,
                     modifier = Modifier.weight(1f)
                 )
                 Image(
                     painter = painterResource(id = R.drawable.logo_shirin_asal),
                     contentDescription = "شیرین عسل",
-                    modifier = Modifier.size(38.dp)
+                    modifier = Modifier.size(36.dp)
                 )
             }
         }
 
-        // کارت IP و تست اتصال (بدون فیلد پورت)
-        Surface(
-            color = Color.White,
+        // تنظیم IP و تست اتصال
+        Card(
+            colors = CardDefaults.cardColors(containerColor = Color.White),
             shape = RoundedCornerShape(12.dp),
-            shadowElevation = 1.dp,
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(
@@ -285,65 +291,53 @@ fun ShopLookupScreen() {
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 OutlinedTextField(
-                    value = serverIp,
-                    onValueChange = { serverIp = it },
+                    value = ipText,
+                    onValueChange = { ipText = it },
                     label = { Text("IP سرور") },
-                    placeholder = { Text("192.168.1.50") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
-
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Button(
-                        onClick = { saveIpOnly() },
+                        onClick = {
+                            val clean = sanitizeIp(ipText)
+                            ipText = clean
+                            prefs.edit().putString("ip", clean).apply()
+                            Toast.makeText(context, "IP ذخیره شد", Toast.LENGTH_SHORT).show()
+                        },
                         modifier = Modifier.weight(1f)
                     ) {
                         Text("ذخیره IP")
                     }
                     Button(
-                        onClick = { runConnectionCheck() },
-                        enabled = !isTesting,
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00695C)),
+                        onClick = { checkConnection() },
+                        enabled = !testing,
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF047857)),
                         modifier = Modifier.weight(1f)
                     ) {
-                        Text(if (isTesting) "در حال تست..." else "تست اتصال")
+                        Text(if (testing) "در حال تست..." else "تست اتصال")
                     }
                 }
-
-                // نشانگر وضعیت اتصال
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    val dotColor = when (isConnected) {
-                        true -> Color(0xFF2E7D32)
-                        false -> Color(0xFFC62828)
-                        null -> Color(0xFF9E9E9E)
+                Text(
+                    text = testResult,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = when (testOk) {
+                        true -> Color(0xFF047857)
+                        false -> Color(0xFFB91C1C)
+                        null -> Color(0xFF374151)
                     }
-                    Box(
-                        modifier = Modifier
-                            .size(10.dp)
-                            .clip(CircleShape)
-                            .background(dotColor)
-                    )
-                    Text(
-                        text = statusMessage,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = Color(0xFF263238)
-                    )
-                }
+                )
             }
         }
 
-        // کادر اسکنر کوچک‌تر (130dp)
-        Surface(
-            color = Color.White,
+        // کادر اسکنر پرسرعت با خط لیزر و دکمه فلش
+        Card(
+            colors = CardDefaults.cardColors(containerColor = Color.White),
             shape = RoundedCornerShape(12.dp),
-            shadowElevation = 1.dp,
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(
@@ -351,128 +345,114 @@ fun ShopLookupScreen() {
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Text(
-                    text = "اسکنر بارکد",
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = Color(0xFF37474F)
-                )
-                if (cameraGranted) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("اسکنر بارکد (فوکوس خودکار)", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    TextButton(
+                        onClick = { torchEnabled = !torchEnabled },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                    ) {
+                        Text(
+                            text = if (torchEnabled) "فلش: روشن" else "فلش: خاموش",
+                            fontSize = 12.sp,
+                            color = if (torchEnabled) Color(0xFFD97706) else Color(0xFF1D4ED8)
+                        )
+                    }
+                }
+
+                if (camGranted) {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth(0.75f)
-                            .height(130.dp)
+                            .height(115.dp)
                             .clip(RoundedCornerShape(10.dp))
-                            .border(1.5.dp, Color(0xFF1565C0), RoundedCornerShape(10.dp))
+                            .border(2.dp, Color(0xFF1D4ED8), RoundedCornerShape(10.dp)),
+                        contentAlignment = Alignment.Center
                     ) {
-                        ScannerView(
-                            onScan = { detected ->
+                        FastCameraBarcodeBox(
+                            torchOn = torchEnabled,
+                            onCode = { code ->
                                 val now = System.currentTimeMillis()
-                                if (detected != lastBarcode || now - lastScanMillis > 2500L) {
-                                    lastBarcode = detected
-                                    lastScanMillis = now
-                                    lookupBarcode(detected)
+                                val isNewCode = code != prevCode
+                                if (isNewCode || now - prevTime > 1200L) {
+                                    prevCode = code
+                                    prevTime = now
+                                    triggerBeepAndVibrate(context)
+                                    queryBarcode(code)
                                 }
                             }
                         )
+                        // خط راهنمای قرمز وسط اسکنر مثل بارکدخوان لیزری
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth(0.88f)
+                                .height(2.dp)
+                                .background(Color(0xCCEF4444))
+                        )
                     }
                 } else {
-                    Button(onClick = { cameraPermissionLauncher.launch(Manifest.permission.CAMERA) }) {
-                        Text("فعال‌سازی دوربین")
+                    Button(onClick = { askCam.launch(Manifest.permission.CAMERA) }) {
+                        Text("مجوز دوربین")
                     }
                 }
             }
         }
 
-        if (isQuerying) {
+        if (loading) {
             LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
         }
 
-        errorMessage?.let { msg ->
-            Surface(
-                color = Color(0xFFFFEBEE),
+        errText?.let { err ->
+            Card(
+                colors = CardDefaults.cardColors(containerColor = Color(0xFFFEE2E2)),
                 shape = RoundedCornerShape(10.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Text(
-                    text = msg,
-                    color = Color(0xFFB71C1C),
-                    fontSize = 12.sp,
-                    modifier = Modifier.padding(10.dp)
-                )
+                Text(err, color = Color(0xFF991B1B), fontSize = 12.sp, modifier = Modifier.padding(10.dp))
             }
         }
 
-        activeProduct?.let { p ->
-            Surface(
-                color = Color.White,
+        latestItem?.let { p ->
+            Card(
+                colors = CardDefaults.cardColors(containerColor = Color.White),
                 shape = RoundedCornerShape(12.dp),
-                shadowElevation = 1.dp,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Column(
-                    modifier = Modifier.padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Text(
-                        text = p.productName,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 15.sp,
-                        color = Color(0xFF111827)
-                    )
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("بارکد:", color = Color(0xFF6B7280), fontSize = 12.sp)
-                        Text(p.barcode, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                    }
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("کد کالا:", color = Color(0xFF6B7280), fontSize = 12.sp)
-                        Text(p.productCode, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                    }
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("موجودی:", color = Color(0xFF6B7280), fontSize = 12.sp)
-                        Text(p.stock, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                    }
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("آخرین قیمت:", color = Color(0xFF6B7280), fontSize = 12.sp)
-                        Text(p.lastPrice, fontWeight = FontWeight.Bold, fontSize = 14.sp, color = Color(0xFF00695C))
-                    }
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(p.productName, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    Text("بارکد: ${p.barcode}", fontSize = 12.sp)
+                    Text("کد کالا: ${p.productCode}", fontSize = 12.sp)
+                    Text("موجودی: ${p.stock}", fontSize = 12.sp)
+                    Text("آخرین قیمت: ${p.lastPrice}", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = Color(0xFF047857))
                 }
             }
         }
 
-        // ذخیره و دانلود فایل محصولات
-        Surface(
-            color = Color.White,
+        // ذخیره و دانلود داکیومنت محصولات
+        Card(
+            colors = CardDefaults.cardColors(containerColor = Color.White),
             shape = RoundedCornerShape(12.dp),
-            shadowElevation = 1.dp,
             modifier = Modifier.fillMaxWidth()
         ) {
-            Column(
-                modifier = Modifier.padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Text(
-                    text = "محصولات ذخیره‌شده: ${savedList.size} قلم",
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 13.sp
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
+            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("تعداد محصولات ثبت‌شده: ${collectedItems.size}", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
-                        onClick = { saveProductsDocument(context, savedList) },
-                        enabled = savedList.isNotEmpty(),
+                        onClick = { saveCollectedCsv(context, collectedItems) },
+                        enabled = collectedItems.isNotEmpty(),
                         modifier = Modifier.weight(1f)
                     ) {
                         Text("دانلود فایل محصولات")
                     }
                     OutlinedButton(
                         onClick = {
-                            savedList.clear()
-                            activeProduct = null
+                            collectedItems.clear()
+                            latestItem = null
                         },
-                        enabled = savedList.isNotEmpty()
+                        enabled = collectedItems.isNotEmpty()
                     ) {
                         Text("پاک کردن")
                     }
@@ -482,20 +462,19 @@ fun ShopLookupScreen() {
     }
 }
 
-private fun saveProductsDocument(context: Context, rows: List<ScannedProductItem>) {
-    if (rows.isEmpty()) return
+private fun saveCollectedCsv(context: Context, items: List<ScannedProductItem>) {
+    if (items.isEmpty()) return
     try {
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
-        val fileName = "hamsayeh_products_$stamp.csv"
-        val csv = buildString {
+        val fileName = "products_export_$stamp.csv"
+        val content = buildString {
             append('\uFEFF')
             append("barcode,product_code,product_name,stock,last_price,scanned_at\n")
-            for (r in rows) {
-                val cleanName = "\"${r.productName.replace("\"", "\"\"")}\""
-                append("${r.barcode},${r.productCode},$cleanName,${r.stock},${r.lastPrice},${r.scannedAt}\n")
+            for (item in items) {
+                val escName = "\"${item.productName.replace("\"", "\"\"")}\""
+                append("${item.barcode},${item.productCode},$escName,${item.stock},${item.lastPrice},${item.scannedAt}\n")
             }
-        }
-        val data = csv.toByteArray(Charsets.UTF_8)
+        }.toByteArray(Charsets.UTF_8)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val cv = ContentValues().apply {
@@ -504,24 +483,36 @@ private fun saveProductsDocument(context: Context, rows: List<ScannedProductItem
                 put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
             }
             val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv)
-            uri?.let { context.contentResolver.openOutputStream(it)?.use { out -> out.write(data) } }
+            uri?.let { context.contentResolver.openOutputStream(it)?.use { out -> out.write(content) } }
         } else {
             val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
             if (!dir.exists()) dir.mkdirs()
-            FileOutputStream(File(dir, fileName)).use { it.write(data) }
+            FileOutputStream(File(dir, fileName)).use { it.write(content) }
         }
-
-        Toast.makeText(context, "ذخیره شد در Downloads: $fileName", Toast.LENGTH_LONG).show()
+        Toast.makeText(context, "فایل $fileName در Downloads ذخیره شد.", Toast.LENGTH_LONG).show()
     } catch (e: Exception) {
         Toast.makeText(context, "خطا در ذخیره فایل: ${e.message}", Toast.LENGTH_LONG).show()
     }
 }
 
 @Composable
-fun ScannerView(onScan: (String) -> Unit) {
+fun FastCameraBarcodeBox(
+    torchOn: Boolean,
+    onCode: (String) -> Unit
+) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val executor = remember { Executors.newSingleThreadExecutor() }
+    var boundCamera by remember { mutableStateOf<Camera?>(null) }
+
+    LaunchedEffect(torchOn, boundCamera) {
+        try {
+            if (boundCamera?.cameraInfo?.hasFlashUnit() == true) {
+                boundCamera?.cameraControl?.enableTorch(torchOn)
+            }
+        } catch (_: Exception) {
+        }
+    }
 
     DisposableEffect(Unit) {
         onDispose { executor.shutdown() }
@@ -529,16 +520,32 @@ fun ScannerView(onScan: (String) -> Unit) {
 
     AndroidView(
         factory = { ctx ->
-            val previewView = PreviewView(ctx)
+            val previewView = PreviewView(ctx).apply {
+                implementationMode = PreviewView.ImplementationMode.PERFORMANCE
+            }
             val future = ProcessCameraProvider.getInstance(ctx)
             future.addListener({
                 val provider = future.get()
                 val preview = Preview.Builder().build().also {
                     it.setSurfaceProvider(previewView.surfaceProvider)
                 }
-                val barcodeScanner = BarcodeScanning.getClient()
+
+                // قفل کردن اسکنر فقط روی بارکدهای کالا برای تشخیص فوری و فوق‌سریع
+                val options = BarcodeScannerOptions.Builder()
+                    .setBarcodeFormats(
+                        Barcode.FORMAT_EAN_13,
+                        Barcode.FORMAT_EAN_8,
+                        Barcode.FORMAT_UPC_A,
+                        Barcode.FORMAT_UPC_E,
+                        Barcode.FORMAT_CODE_128,
+                        Barcode.FORMAT_CODE_39,
+                        Barcode.FORMAT_ITF
+                    )
+                    .build()
+                val scanner = BarcodeScanning.getClient(options)
+
                 val analyzer = ImageAnalysis.Builder()
-                    .setTargetResolution(Size(1280, 720))
+                    .setTargetResolution(Size(1920, 1080))
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                     .build()
 
@@ -546,10 +553,10 @@ fun ScannerView(onScan: (String) -> Unit) {
                     val media = proxy.image
                     if (media != null) {
                         val img = InputImage.fromMediaImage(media, proxy.imageInfo.rotationDegrees)
-                        barcodeScanner.process(img)
-                            .addOnSuccessListener { list ->
-                                list.firstOrNull()?.rawValue?.let { valStr ->
-                                    if (valStr.isNotBlank()) onScan(valStr)
+                        scanner.process(img)
+                            .addOnSuccessListener { barcodes ->
+                                barcodes.firstOrNull()?.rawValue?.let { raw ->
+                                    if (raw.isNotBlank()) onCode(raw)
                                 }
                             }
                             .addOnCompleteListener { proxy.close() }
@@ -560,12 +567,35 @@ fun ScannerView(onScan: (String) -> Unit) {
 
                 try {
                     provider.unbindAll()
-                    provider.bindToLifecycle(
+                    val cam = provider.bindToLifecycle(
                         lifecycleOwner,
                         CameraSelector.DEFAULT_BACK_CAMERA,
                         preview,
                         analyzer
                     )
+                    boundCamera = cam
+
+                    // فوکوس خودکار پیوسته در مرکز کادر + امکان لمس برای فوکوس دستی
+                    previewView.post {
+                        val factory = previewView.meteringPointFactory
+                        val centerPoint = factory.createPoint(
+                            previewView.width / 2f,
+                            previewView.height / 2f
+                        )
+                        val action = FocusMeteringAction.Builder(centerPoint)
+                            .setAutoCancelDuration(2, TimeUnit.SECONDS)
+                            .build()
+                        cam.cameraControl.startFocusAndMetering(action)
+                    }
+
+                    previewView.setOnTouchListener { _, event ->
+                        if (event.action == MotionEvent.ACTION_DOWN) {
+                            val point = previewView.meteringPointFactory.createPoint(event.x, event.y)
+                            val action = FocusMeteringAction.Builder(point).build()
+                            cam.cameraControl.startFocusAndMetering(action)
+                        }
+                        true
+                    }
                 } catch (_: Exception) {
                 }
             }, ContextCompat.getMainExecutor(ctx))
