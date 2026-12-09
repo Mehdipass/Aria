@@ -57,7 +57,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
 
-data class ProductInfo(
+data class ScannedProductItem(
     val barcode: String,
     val productCode: String,
     val productName: String,
@@ -121,13 +121,13 @@ fun ShopLookupScreen() {
         }
     }
 
-    var currentProduct by remember { mutableStateOf<ProductInfo?>(null) }
+    var currentProduct by remember { mutableStateOf<ScannedProductItem?>(null) }
     var lookupError by remember { mutableStateOf<String?>(null) }
     var isLoading by remember { mutableStateOf(false) }
     var lastScannedBarcode by remember { mutableStateOf("") }
     var lastScanTime by remember { mutableStateOf(0L) }
 
-    val scannedProducts = remember { mutableStateListOf<ProductInfo>() }
+    val scannedProducts = remember { mutableStateListOf<ScannedProductItem>() }
 
     fun fetchProduct(barcode: String) {
         val cleanIp = cleanServerIp(serverIp)
@@ -159,7 +159,7 @@ fun ShopLookupScreen() {
                 if (result.first == 200) {
                     val json = JSONObject(result.second)
                     val timeNow = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date())
-                    val item = ProductInfo(
+                    val item = ScannedProductItem(
                         barcode = json.optString("barcode", barcode),
                         productCode = json.optString("product_code", "-"),
                         productName = json.optString("product_name", "-"),
@@ -474,7 +474,7 @@ private fun InfoRow(label: String, value: String) {
     }
 }
 
-private fun exportProductsToDownloads(context: Context, items: List<ProductInfo>) {
+private fun exportProductsToDownloads(context: Context, items: List<ScannedProductItem>) {
     if (items.isEmpty()) return
     try {
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
