@@ -131,7 +131,7 @@ fun MainShopScreen() {
     val scope = rememberCoroutineScope()
     val prefs = remember { context.getSharedPreferences("hamsayeh_prefs", Context.MODE_PRIVATE) }
 
-    var ipText by remember { mutableStateOf(prefs.getString("ip", "192.168.1.50") ?: "192.168.1.50") }
+    var ipText by remember { mutableStateOf(prefs.getString("ip", "172.18.3.205") ?: "172.18.3.205") }
     var testResult by remember { mutableStateOf("وضعیت اتصال: بررسی نشده") }
     var testOk by remember { mutableStateOf<Boolean?>(null) }
     var testing by remember { mutableStateOf(false) }
