@@ -70,10 +70,12 @@ import java.util.concurrent.TimeUnit
 
 data class ScannedProductItem(
     val barcode: String,
-    val productCode: String,
-    val productName: String,
-    val stock: String,
-    val lastPrice: String,
+    val proCode: String,
+    val proDes: String,
+    val model: String,
+    val qty: String,
+    val labelPrice: String,
+    val salePrice: String,
     val scannedAt: String
 )
 
@@ -169,7 +171,7 @@ fun MainShopScreen() {
             testResult = "وضعیت اتصال: در حال تست $ip:8000 ..."
             val ok = withContext(Dispatchers.IO) {
                 try {
-                    val conn = (URL("http://$ip:8000/lookup?barcode=0").openConnection() as HttpURLConnection).apply {
+                    val conn = (URL("http://$ip:8000/lookup?barcode=ping").openConnection() as HttpURLConnection).apply {
                         requestMethod = "GET"
                         connectTimeout = 2500
                         readTimeout = 2500
@@ -213,12 +215,16 @@ fun MainShopScreen() {
                 if (code == 200) {
                     val j = JSONObject(body)
                     val nowStr = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date())
+                    val sale = j.optString("sale_price", j.optString("last_price", "0"))
+                    val label = j.optString("label_price", sale)
                     val item = ScannedProductItem(
                         barcode = j.optString("barcode", rawBarcode),
-                        productCode = j.optString("product_code", "-"),
-                        productName = j.optString("product_name", "-"),
-                        stock = j.optString("stock", "0"),
-                        lastPrice = j.optString("last_price", "0"),
+                        proCode = j.optString("product_code", "-"),
+                        proDes = j.optString("product_name", "-"),
+                        model = j.optString("model", "-"),
+                        qty = j.optString("stock", "0"),
+                        labelPrice = label,
+                        salePrice = sale,
                         scannedAt = nowStr
                     )
                     latestItem = item
@@ -247,7 +253,6 @@ fun MainShopScreen() {
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // هدر لوگوها
         Card(
             colors = CardDefaults.cardColors(containerColor = Color.White),
             shape = RoundedCornerShape(12.dp),
@@ -280,7 +285,6 @@ fun MainShopScreen() {
             }
         }
 
-        // تنظیم IP و تست اتصال
         Card(
             colors = CardDefaults.cardColors(containerColor = Color.White),
             shape = RoundedCornerShape(12.dp),
@@ -334,7 +338,6 @@ fun MainShopScreen() {
             }
         }
 
-        // کادر اسکنر پرسرعت با خط لیزر و دکمه فلش
         Card(
             colors = CardDefaults.cardColors(containerColor = Color.White),
             shape = RoundedCornerShape(12.dp),
@@ -385,7 +388,6 @@ fun MainShopScreen() {
                                 }
                             }
                         )
-                        // خط راهنمای قرمز وسط اسکنر مثل بارکدخوان لیزری
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth(0.88f)
@@ -422,16 +424,17 @@ fun MainShopScreen() {
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(p.productName, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    Text(p.proDes, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    Text("کد محصول: ${p.proCode}", fontSize = 12.sp)
+                    Text("مدل: ${p.model}", fontSize = 12.sp)
                     Text("بارکد: ${p.barcode}", fontSize = 12.sp)
-                    Text("کد کالا: ${p.productCode}", fontSize = 12.sp)
-                    Text("موجودی: ${p.stock}", fontSize = 12.sp)
-                    Text("آخرین قیمت: ${p.lastPrice}", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = Color(0xFF047857))
+                    Text("تعداد (موجودی): ${p.qty}", fontSize = 12.sp)
+                    Text("قیمت پایه: ${p.labelPrice}", fontSize = 12.sp, color = Color(0xFF374151))
+                    Text("قیمت فروش: ${p.salePrice}", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = Color(0xFF047857))
                 }
             }
         }
 
-        // ذخیره و دانلود داکیومنت محصولات
         Card(
             colors = CardDefaults.cardColors(containerColor = Color.White),
             shape = RoundedCornerShape(12.dp),
@@ -469,10 +472,11 @@ private fun saveCollectedCsv(context: Context, items: List<ScannedProductItem>) 
         val fileName = "products_export_$stamp.csv"
         val content = buildString {
             append('\uFEFF')
-            append("barcode,product_code,product_name,stock,last_price,scanned_at\n")
+            append("barcode,pro_code,pro_des,model,qty,label_price,sale_price,scanned_at\n")
             for (item in items) {
-                val escName = "\"${item.productName.replace("\"", "\"\"")}\""
-                append("${item.barcode},${item.productCode},$escName,${item.stock},${item.lastPrice},${item.scannedAt}\n")
+                val escDes = "\"${item.proDes.replace("\"", "\"\"")}\""
+                val escModel = "\"${item.model.replace("\"", "\"\"")}\""
+                append("${item.barcode},${item.proCode},$escDes,$escModel,${item.qty},${item.labelPrice},${item.salePrice},${item.scannedAt}\n")
             }
         }.toByteArray(Charsets.UTF_8)
 
@@ -530,7 +534,6 @@ fun FastCameraBarcodeBox(
                     it.setSurfaceProvider(previewView.surfaceProvider)
                 }
 
-                // قفل کردن اسکنر فقط روی بارکدهای کالا برای تشخیص فوری و فوق‌سریع
                 val options = BarcodeScannerOptions.Builder()
                     .setBarcodeFormats(
                         Barcode.FORMAT_EAN_13,
@@ -575,7 +578,6 @@ fun FastCameraBarcodeBox(
                     )
                     boundCamera = cam
 
-                    // فوکوس خودکار پیوسته در مرکز کادر + امکان لمس برای فوکوس دستی
                     previewView.post {
                         val factory = previewView.meteringPointFactory
                         val centerPoint = factory.createPoint(
